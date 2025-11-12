@@ -1,0 +1,17 @@
+[package]
+name = "sync"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+log.workspace = true
+env_logger.workspace = true
+nostr-archive-cursor.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+
+shared = { path = "../shared" }
+
+thousands = "0.2.0"
+clap = { version = "4.5.23", features = ["derive"] }
+nostr-sdk = "0.44.1"

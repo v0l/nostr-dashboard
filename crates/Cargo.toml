@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [ "api","precompute", "shared", "sync"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+log = "0.4.28"
+nostr-archive-cursor = "0.2"
+anyhow = "1.0.94"
+env_logger = "0.11.8"
+hex = "0.4.3"
+tokio = { version = "1.42.0", features = ["rt", "rt-multi-thread", "macros", "sync"] }
