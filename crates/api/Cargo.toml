@@ -11,6 +11,9 @@ tokio.workspace = true
 shared = { path = "../shared" }
 hex.workspace = true
 
+nostr-sdk = "0.44.1"
 rocket = { version = "0.5.1", features = ["json", "http2"] }
 config = { version = "0.15.18", features = ["yaml"] }
 serde = { version = "1.0.228", features = ["derive"] }
+futures = "0.3.31"
+tokio-util = "0.7.17"

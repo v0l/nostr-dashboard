@@ -1,7 +1,7 @@
 mod clients;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use clients::*;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod activity;
 pub use activity::*;
@@ -16,8 +16,8 @@ mod active_users;
 pub use active_users::*;
 
 mod pubkey_stats;
+use crate::{PreCursor, StatObject};
 pub use pubkey_stats::*;
-
 
 #[derive(Default)]
 pub struct CounterTrusted {
@@ -65,4 +65,15 @@ impl CounterTrusted {
             self.not_trusted += amount;
         }
     }
+}
+
+pub async fn load_all_reports(pre_cursor: PreCursor) -> Vec<Box<dyn StatObject>> {
+    let mut all_stats: Vec<Box<dyn StatObject>> = vec![];
+    all_stats.push(Box::new(ClientStatsReport::new()));
+    all_stats.push(Box::new(PubkeyStatsReport::new()));
+    all_stats.push(Box::new(ActivityReport::new(pre_cursor.clone())));
+    all_stats.push(Box::new(PageRankReport::new(pre_cursor.clone())));
+    all_stats.push(Box::new(FollowersReport::new(pre_cursor.clone())));
+    all_stats.push(Box::new(ActiveUsersReport::new(pre_cursor.clone())));
+    all_stats
 }

@@ -2,14 +2,10 @@ use anyhow::Result;
 use clap::Parser;
 use log::{error, info};
 use nostr_archive_cursor::NostrCursor;
-use shared::{
-    ActiveUsersReport, ActivityReport, ClientStatsReport, FollowersReport, PageRankReport,
-    PerformanceTracker, PreCursor, PubkeyStatsReport, StatObject,
-};
+use shared::{PerformanceTracker, PreCursor, StatObject, load_all_reports};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use thousands::Separable;
 use tokio::sync::Mutex;
 
 #[derive(Parser)]
@@ -62,16 +58,13 @@ fn main() -> Result<()> {
         runtime.block_on(async { pre_cursor.load(&args.output).await })?;
         info!("Loaded precursor: {}", pre_cursor);
         if args.rebuild_pagerank {
-            pre_cursor.rebuild();
-            runtime.block_on(async { pre_cursor.save(&args.output).await })?;
+            runtime.block_on(async {
+                pre_cursor.rebuild().await;
+                pre_cursor.save(&args.output).await
+            })?;
         }
-        let pre_cursor = Arc::new(pre_cursor);
-        all_stats.push(Box::new(ClientStatsReport::new()));
-        all_stats.push(Box::new(PubkeyStatsReport::new()));
-        all_stats.push(Box::new(ActivityReport::new(pre_cursor.clone())));
-        all_stats.push(Box::new(PageRankReport::new(pre_cursor.clone())));
-        all_stats.push(Box::new(FollowersReport::new(pre_cursor.clone())));
-        all_stats.push(Box::new(ActiveUsersReport::new(pre_cursor.clone())));
+        let all_reports = runtime.block_on(async { load_all_reports(pre_cursor).await });
+        all_stats.extend(all_reports);
     }
 
     // Shared stats storage with async mutex
@@ -90,17 +83,18 @@ fn main() -> Result<()> {
             .walk_with(move |e| {
                 let stats_clone = stats_clone.clone();
                 let perf_clone = perf_clone.clone();
-                async move {
+                Box::pin(async move {
                     // skip ephemeral
                     if e.kind >= 20_000 && e.kind < 30_000 {
                         return;
                     }
                     // Acquire lock and increment all stats
-                    let mut stats = stats_clone.lock().await;
-                    for stat in stats.iter_mut() {
-                        stat.incr(&e);
+                    {
+                        let mut stats = stats_clone.lock().await;
+                        for stat in stats.iter_mut() {
+                            stat.incr(&e).await;
+                        }
                     }
-                    drop(stats); // Release lock early
 
                     // Update performance tracker (lock-free)
                     perf_clone.record_event();
@@ -108,7 +102,7 @@ fn main() -> Result<()> {
                     if perf_clone.should_report() {
                         perf_clone.report();
                     }
-                }
+                })
             })
             .await;
     });

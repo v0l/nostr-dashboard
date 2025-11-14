@@ -1,10 +1,12 @@
 use anyhow::Result;
 use clap::Parser;
-use log::{error, info};
+use indicatif::ProgressBar;
+use log::{error, info, warn};
 use nostr_archive_cursor::JsonFilesDatabase;
-use nostr_sdk::prelude::SyncProgress;
-use nostr_sdk::{Client, Filter, SyncOptions, Timestamp};
+use nostr_sdk::prelude::{NostrDatabase, SyncProgress};
+use nostr_sdk::{Client, Filter, RelayPoolNotification, SyncOptions, Timestamp};
 use std::path::PathBuf;
+use thousands::Separable;
 
 /// Sync data with negentropy to fill in the gaps
 #[derive(Parser)]
@@ -31,7 +33,7 @@ struct Args {
     pub window_size: u64,
 
     /// Maximum age to sync backwards (in seconds, 0 = no limit)
-    #[arg(long, default_value_t = 60 * 60 * 24 * 90)]
+    #[arg(long, default_value_t = 60 * 60 * 24 * 365)]
     pub max_age: u64,
 
     /// Relays to sync from
@@ -46,9 +48,10 @@ async fn main() -> Result<()> {
 
     info!("Starting sync process...");
     let mut db = JsonFilesDatabase::new(args.input.clone())?;
+    info!("Database loaded.");
 
     // rebuild index if opening a directory with empty index
-    if db.count_keys() == 0
+    if db.is_index_empty()
         && let Ok(files) = db.list_files().await
         && !files.is_empty()
     {
@@ -56,8 +59,20 @@ async fn main() -> Result<()> {
         db.rebuild_index().await?;
     }
 
+    let default_relays = vec![
+        "wss://relay.snort.social".to_string(),
+        "wss://relay.damus.io".to_string(),
+        "wss://nostr.bitcoiner.social".to_string(),
+        "wss://nostr.oxtr.dev".to_string(),
+        "wss://offchain.pub/".to_string(),
+    ];
+    let add_relays = if args.relay.is_empty() {
+        &default_relays
+    } else {
+        &args.relay
+    };
     let client = Client::builder().build();
-    for r in args.relay {
+    for r in add_relays {
         client.add_relay(r).await?;
     }
     client.connect().await;
@@ -65,22 +80,23 @@ async fn main() -> Result<()> {
     // start sync process
     let (tx, mut rx) = SyncProgress::channel();
     tokio::spawn(async move {
+        let px = ProgressBar::no_length();
         while let Ok(_) = rx.changed().await {
             let p = rx.borrow();
-            info!(
-                "Sync progress: {}/{} {:.2}%",
-                p.current,
-                p.total,
-                100.0 * (p.current as f64 / p.total as f64)
-            );
+            if let Some(l) = px.length()
+                && l != p.total
+            {
+                px.set_length(p.total);
+            } else if px.length().is_none() {
+                px.set_length(p.total);
+            }
+            px.set_position(p.current);
         }
     });
     // Calculate time windows starting from current timestamp
     let now = Timestamp::now().as_secs();
     let window_size = args.window_size;
     let max_age = args.max_age;
-
-    let ids = db.list_ids();
 
     // Calculate number of windows based on max_age
     let num_windows = if max_age > 0 {
@@ -89,6 +105,23 @@ async fn main() -> Result<()> {
         // If max_age is 0, sync only the current window
         1
     };
+
+    let client_sub = client.clone();
+    let db_sub = db.clone();
+    tokio::spawn(async move {
+        let mut notifications = client_sub.notifications();
+        while let Ok(msg) = notifications.recv().await {
+            match msg {
+                RelayPoolNotification::Event { event, .. } => {
+                    if let Err(e) = db_sub.save_event(&event).await {
+                        error!("Error writing event: {}", e);
+                    }
+                }
+                RelayPoolNotification::Message { .. } => {}
+                RelayPoolNotification::Shutdown => {}
+            }
+        }
+    });
 
     info!(
         "Syncing {} windows of {} seconds each",
@@ -112,6 +145,12 @@ async fn main() -> Result<()> {
             .since(Timestamp::from(since))
             .until(Timestamp::from(until));
 
+        let ids = db.list_ids(since, until);
+        if ids.is_empty() {
+            warn!("No ids in database for range, full sync started..")
+        } else {
+            info!("Have {} events", ids.len().separate_with_commas());
+        }
         let opts = SyncOptions::default().progress(tx.clone());
         let targets = client
             .relays()
@@ -119,10 +158,24 @@ async fn main() -> Result<()> {
             .into_iter()
             .map(|r| (r.0, (filter_base.clone(), ids.clone())));
 
-        if let Err(e) = client.pool().sync_targeted(targets, &opts).await {
-            error!("Failed to sync window {}: {}", window_idx + 1, e);
-        } else {
-            info!("Window {}/{} complete", window_idx + 1, num_windows);
+        match client.pool().sync_targeted(targets, &opts).await {
+            Err(e) => error!("Failed to sync window {}: {}", window_idx + 1, e),
+            Ok(n) => {
+                let received = n.received.len();
+                let missing = n.remote.len();
+                info!(
+                    "Window {}/{} complete, {} events received ({:.2}%), {} errors",
+                    window_idx + 1,
+                    num_windows,
+                    received.separate_with_commas(),
+                    100.0 * (received as f64 / missing as f64),
+                    n.failed
+                        .iter()
+                        .map(|(r, e)| format!("{}={}", r, e))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
         }
     }
 

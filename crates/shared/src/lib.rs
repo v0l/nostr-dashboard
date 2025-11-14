@@ -1,6 +1,6 @@
 use anyhow::Result;
-use async_trait::async_trait;
-use nostr_archive_cursor::NostrEvent;
+pub use async_trait::async_trait;
+pub use nostr_archive_cursor::NostrEventBorrowed;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt::Display;
@@ -14,13 +14,14 @@ pub use perf::*;
 pub use precursor::*;
 pub use reports::*;
 
+
 /// Generic stats object which can be counted and resumed
 #[async_trait]
 pub trait StatObject: Send + Sync + Display {
     fn name(&self) -> &'static str;
 
     /// Increment internal stats based on provided event
-    fn incr(&mut self, ev: &NostrEvent);
+    async fn incr(&mut self, ev: &NostrEventBorrowed<'_>);
 
     /// Save this stat object to disk
     async fn save(&mut self, base: &Path) -> Result<()>;

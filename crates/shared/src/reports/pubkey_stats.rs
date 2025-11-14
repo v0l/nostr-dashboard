@@ -1,33 +1,50 @@
 use crate::StatObject;
 use anyhow::Result;
 use async_trait::async_trait;
-use nostr_archive_cursor::NostrEvent;
-use serde_bytes::ByteArray;
+use log::info;
+use nostr_archive_cursor::NostrEventBorrowed;
+use rmp_serde::config::BytesMode;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::time::Instant;
 use thousands::Separable;
 
 /// Report tracking event timeline for each pubkey organized by kind
 pub struct PubkeyStatsReport {
+    should_save: bool,
     /// pubkey -> date -> kind -> count
-    data: HashMap<ByteArray<32>, HashMap<u64, HashMap<u32, u64>>>,
+    data: HashMap<[u8; 32], HashMap<u64, HashMap<u32, u64>>>,
+}
+
+impl Default for PubkeyStatsReport {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PubkeyStatsReport {
     pub fn new() -> Self {
         Self {
+            should_save: false,
             data: HashMap::new(),
         }
     }
 
     pub fn from_slice(data: &[u8]) -> Result<Self> {
         let data = rmp_serde::from_slice(data)?;
-        Ok(Self { data })
+        Ok(Self {
+            should_save: false,
+            data,
+        })
     }
 
     pub fn to_slice(&self) -> Result<Vec<u8>> {
-        Ok(rmp_serde::to_vec(&self.data)?)
+        let mut buf = Vec::new();
+        let mut ser = rmp_serde::Serializer::new(&mut buf).with_bytes(BytesMode::ForceAll);
+        self.data.serialize(&mut ser)?;
+        Ok(buf)
     }
 
     pub fn for_pubkey(&self, pk: [u8; 32]) -> Option<&HashMap<u64, HashMap<u32, u64>>> {
@@ -41,13 +58,13 @@ impl StatObject for PubkeyStatsReport {
         "pubkey_stats"
     }
 
-    fn incr(&mut self, ev: &NostrEvent) {
+    async fn incr(&mut self, ev: &NostrEventBorrowed<'_>) {
         const DAY: u64 = 60 * 60 * 24;
 
         // Round timestamp to day boundary
         let date = ev.created_at - (ev.created_at % DAY);
 
-        let pubkey: [u8; 32] = if let Some(p) = hex::decode(&ev.pubkey)
+        let pubkey: [u8; 32] = if let Some(p) = hex::decode(ev.pubkey)
             .ok()
             .and_then(|p| p.as_slice().try_into().ok())
         {
@@ -57,22 +74,35 @@ impl StatObject for PubkeyStatsReport {
         };
 
         // Get or create the pubkey's timeline
-        let timeline = self
-            .data
-            .entry(ByteArray::new(pubkey))
-            .or_insert_with(HashMap::new);
+        let timeline = self.data.entry(pubkey).or_insert_with(|| {
+            self.should_save = true;
+            HashMap::new()
+        });
 
         // Get or create the day's kind stats
-        let kinds = timeline.entry(date).or_insert_with(HashMap::new);
+        let kinds = timeline.entry(date).or_default();
 
         // Increment the count for this kind
         *kinds.entry(ev.kind).or_insert(0) += 1;
+        self.should_save = true;
     }
 
     async fn save(&mut self, base: &Path) -> Result<()> {
+        if !self.should_save {
+            return Ok(());
+        }
+
+        let start = Instant::now();
         let out_path = base.join(format!("{}.dat", self.name()));
         let data = self.to_slice()?;
-        tokio::fs::write(out_path, &data).await?;
+        tokio::fs::write(&out_path, &data).await?;
+        info!(
+            "Saved {} to {} in {} ms",
+            self.name(),
+            out_path.display(),
+            start.elapsed().as_millis()
+        );
+        self.should_save = false;
         Ok(())
     }
 

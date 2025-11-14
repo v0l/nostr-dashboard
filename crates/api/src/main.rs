@@ -1,26 +1,35 @@
 use crate::cors::CORS;
-use anyhow::{Result, bail};
+use crate::ingest::Ingest;
+use crate::stats::AllApiStats;
+use anyhow::{Result};
 use config::Config;
-use log::info;
+use nostr_sdk::Client;
 use rocket::fs::FileServer;
 use rocket::http::Method;
 use rocket::response::Responder;
 use rocket::serde::json::Json;
 use rocket::shield::Shield;
-use rocket::{Request, Rocket, State, routes};
-use serde::{Deserialize, Serialize};
-use shared::PubkeyStatsReport;
+use rocket::{Rocket, State, routes};
+use serde::Deserialize;
+use shared::StatObject;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::path::PathBuf;
+use std::time::{Duration};
+use tokio_util::sync::CancellationToken;
 
 mod cors;
+mod ingest;
+mod stats;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Settings {
+    /// Data directory of reports
     #[serde(default = "PathBuf::default")]
     pub data_dir: PathBuf,
+
+    /// List of relays to pull events from
+    #[serde(default = "Vec::new")]
+    pub relay: Vec<String>,
 }
 
 #[rocket::main]
@@ -34,12 +43,30 @@ async fn main() -> Result<()> {
 
     let settings: Settings = builder.try_deserialize()?;
 
-    let stats = AllStats::new(&settings.data_dir).await?;
+    let mut stats = AllApiStats::new(&settings.data_dir).await?;
     let fs = FileServer::from(&settings.data_dir);
 
+    let client = Client::builder().build();
+    for r in &settings.relay {
+        client.add_relay(r).await?;
+    }
+    if settings.relay.is_empty() {
+        for r in ["wss://relay.snort.social",
+            "wss://relay.primal.net",
+            "wss://relay.nostr.band",
+            "wss://nos.lol",
+            "wss://nostr.wine",
+            "wss://nostr.bitcoiner.social",
+            "wss://nostr.oxtr.dev",
+            "wss://offchain.pub/"] {
+            client.add_relay(r).await?;
+        }
+    }
+    client.connect().await;
+
     let rocket = Rocket::build()
-        .manage(settings)
-        .manage(stats)
+        .manage(settings.clone())
+        .manage(stats.clone())
         .attach(CORS)
         .attach(Shield::new())
         .mount("/", routes![get_pubkey_stats])
@@ -54,27 +81,43 @@ async fn main() -> Result<()> {
             )],
         );
 
-    rocket.launch().await?;
+    let ingest = Ingest::new(client, stats.clone());
+    let token = CancellationToken::new();
+    let t_saver = token.clone();
+    let saver = tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = t_saver.cancelled() => {
+                    break;
+                }
+                _ = timer.tick() => {
+                    stats.save(&settings.data_dir).await?;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
 
+    let t_rocket = token.clone();
+    let t_ingest = token.clone();
+    futures::future::try_join3(
+        async move {
+            rocket.launch().await?;
+            t_rocket.cancel();
+            Ok::<(), anyhow::Error>(())
+        },
+        async move {
+            ingest.start(t_ingest).await??;
+            Ok(())
+        },
+        async move {
+            saver.await??;
+            Ok(())
+        },
+    )
+    .await?;
     Ok(())
-}
-
-/// Struct containing access to the parsed report data
-struct AllStats {
-    pub pubkey_stats: Arc<RwLock<PubkeyStatsReport>>,
-}
-
-impl AllStats {
-    pub async fn new(base: &Path) -> Result<Self> {
-        info!("Initializing all stats...");
-        let pubkey_stats =
-            PubkeyStatsReport::from_slice(&tokio::fs::read(&base.join("pubkey_stats.dat")).await?)?;
-
-        info!("Loaded public key stats {}", pubkey_stats);
-        Ok(Self {
-            pubkey_stats: Arc::new(RwLock::new(pubkey_stats)),
-        })
-    }
 }
 
 type PerPubkeyStats = HashMap<u64, HashMap<u32, u64>>;
@@ -90,7 +133,7 @@ enum ApiResponse<T> {
 #[rocket::get("/api/pubkey_stats/<pubkey>")]
 async fn get_pubkey_stats(
     pubkey: &str,
-    all_stats: &State<AllStats>,
+    all_stats: &State<AllApiStats>,
 ) -> ApiResponse<PerPubkeyStats> {
     let pk_slice: [u8; 32] =
         if let Some(p) = hex::decode(pubkey).ok().and_then(|x| x.try_into().ok()) {
@@ -101,9 +144,8 @@ async fn get_pubkey_stats(
             };
         };
 
-    let stats = all_stats.pubkey_stats.read().await;
-    if let Some(s) = stats.for_pubkey(pk_slice) {
-        ApiResponse::Json(Json(s.clone()))
+    if let Some(s) = all_stats.pubkey_stats(pk_slice).await {
+        ApiResponse::Json(Json(s))
     } else {
         ApiResponse::Error {
             message: format!("No stats found for pubkey {}", pubkey),

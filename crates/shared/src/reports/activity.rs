@@ -1,11 +1,12 @@
 use crate::{CounterTrusted, PreCursor, StatObject};
 use async_trait::async_trait;
-use nostr_archive_cursor::NostrEvent;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use log::info;
+use nostr_archive_cursor::NostrEventBorrowed;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::time::Instant;
 use thousands::Separable;
 
 fn parse_invoice_amount(bolt11: &str) -> Option<u64> {
@@ -57,13 +58,15 @@ struct DailyReport {
 
 /// Simple daily activity, number of posts by date
 pub struct ActivityReport {
+    should_save: bool,
     data: HashMap<u64, DailyReport>,
-    pre_cursor: Arc<PreCursor>,
+    pre_cursor: PreCursor,
 }
 
 impl ActivityReport {
-    pub fn new(pre_cursor: Arc<PreCursor>) -> Self {
+    pub fn new(pre_cursor: PreCursor) -> Self {
         Self {
+            should_save: false,
             data: HashMap::new(),
             pre_cursor,
         }
@@ -76,22 +79,26 @@ impl StatObject for ActivityReport {
         "activity"
     }
 
-    fn incr(&mut self, ev: &NostrEvent) {
+    async fn incr(&mut self, ev: &NostrEventBorrowed<'_>) {
         const DAY: u64 = 60 * 60 * 24;
         let date = ev.created_at - (ev.created_at % DAY);
-        let is_trusted = self.pre_cursor.is_trusted(&ev.pubkey);
+        let is_trusted = self.pre_cursor.is_trusted(ev.pubkey).await;
 
-        let report = self.data.entry(date).or_insert_with(|| DailyReport {
-            zaps_value: CounterTrusted::default(),
-            kinds: HashMap::new(),
+        let report = self.data.entry(date).or_insert_with(|| {
+            self.should_save = true;
+            DailyReport {
+                zaps_value: CounterTrusted::default(),
+                kinds: HashMap::new(),
+            }
         });
 
         // track event kinds
         report
             .kinds
             .entry(ev.kind)
-            .or_insert_with(CounterTrusted::default)
+            .or_default()
             .incr(is_trusted, 1);
+        self.should_save = true;
 
         // count zaps
         if ev.kind == 9735 {
@@ -99,13 +106,13 @@ impl StatObject for ActivityReport {
                 .tags
                 .iter()
                 .find(|t| t[0] == "description")
-                .and_then(|t| serde_json::from_str::<NostrEvent>(&t[1]).ok())
+                .and_then(|t| serde_json::from_str::<NostrEventBorrowed<'_>>(t[1]).ok())
             {
                 // Try to get amount from the zap request's amount tag
                 request
                     .tags
                     .iter()
-                    .find(|t| t.get(0).map(|v| v.as_str()) == Some("amount"))
+                    .find(|t| t.first() == Some(&"amount"))
                     .and_then(|t| t.get(1))
                     .and_then(|t| t.parse::<u64>().ok())
             } else {
@@ -115,7 +122,7 @@ impl StatObject for ActivityReport {
                 // Fallback: parse bolt11 invoice from the zap receipt
                 ev.tags
                     .iter()
-                    .find(|t| t.get(0).map(|v| v.as_str()) == Some("bolt11"))
+                    .find(|t| t.first() == Some(&"bolt11"))
                     .and_then(|t| t.get(1))
                     .and_then(|invoice| parse_invoice_amount(invoice))
             });
@@ -127,9 +134,21 @@ impl StatObject for ActivityReport {
     }
 
     async fn save(&mut self, base: &Path) -> anyhow::Result<()> {
+        if !self.should_save {
+            return Ok(());
+        }
+
+        let start = Instant::now();
         let out_path = base.join(format!("{}.json", self.name()));
         let json = serde_json::to_string_pretty(&self.data)?;
-        tokio::fs::write(out_path, json).await?;
+        tokio::fs::write(&out_path, json).await?;
+        info!(
+            "Saved {} to {} in {} ms",
+            self.name(),
+            out_path.display(),
+            start.elapsed().as_millis()
+        );
+        self.should_save = false;
         Ok(())
     }
 
@@ -147,7 +166,9 @@ impl StatObject for ActivityReport {
 impl fmt::Display for ActivityReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let total_days = self.data.len();
-        let total_events: u64 = self.data.values()
+        let total_events: u64 = self
+            .data
+            .values()
             .flat_map(|d| d.kinds.values())
             .map(|c| c.trusted + c.not_trusted)
             .sum();

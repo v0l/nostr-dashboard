@@ -1,11 +1,12 @@
 use crate::{CounterTrusted, PreCursor, StatObject};
 use async_trait::async_trait;
-use nostr_archive_cursor::NostrEvent;
+use log::info;
+use nostr_archive_cursor::NostrEventBorrowed;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
+use std::time::Instant;
 use thousands::Separable;
 
 #[derive(Serialize, Deserialize)]
@@ -26,17 +27,19 @@ struct WeeklyActiveUsers {
 
 /// Report tracking daily and weekly active users
 pub struct ActiveUsersReport {
+    should_save: bool,
     /// Daily unique pubkeys (date -> set of pubkeys)
     daily_users: HashMap<u64, HashSet<String>>,
     /// Weekly unique pubkeys (week_start -> set of pubkeys)
     weekly_users: HashMap<u64, HashSet<String>>,
     /// Pre-computed trust data
-    pre_cursor: Arc<PreCursor>,
+    pre_cursor: PreCursor,
 }
 
 impl ActiveUsersReport {
-    pub fn new(pre_cursor: Arc<PreCursor>) -> Self {
+    pub fn new(pre_cursor: PreCursor) -> Self {
         Self {
+            should_save: false,
             daily_users: HashMap::new(),
             weekly_users: HashMap::new(),
             pre_cursor,
@@ -44,48 +47,44 @@ impl ActiveUsersReport {
     }
 
     /// Convert internal data to daily report format
-    fn build_daily_report(&self) -> Vec<DailyActiveUsers> {
-        let mut result: Vec<_> = self
-            .daily_users
-            .iter()
-            .map(|(date, pubkeys)| {
-                let mut counter = CounterTrusted::default();
+    async fn build_daily_report(&self) -> Vec<DailyActiveUsers> {
+        let mut result = Vec::new();
 
-                for pubkey in pubkeys {
-                    let is_trusted = self.pre_cursor.is_trusted(pubkey);
-                    counter.incr(is_trusted, 1);
-                }
+        for (date, pubkeys) in &self.daily_users {
+            let mut counter = CounterTrusted::default();
 
-                DailyActiveUsers {
-                    date: *date,
-                    users: counter,
-                }
-            })
-            .collect();
+            for pubkey in pubkeys {
+                let is_trusted = self.pre_cursor.is_trusted(pubkey).await;
+                counter.incr(is_trusted, 1);
+            }
+
+            result.push(DailyActiveUsers {
+                date: *date,
+                users: counter,
+            });
+        }
 
         result.sort_by_key(|d| d.date);
         result
     }
 
     /// Convert internal data to weekly report format
-    fn build_weekly_report(&self) -> Vec<WeeklyActiveUsers> {
-        let mut result: Vec<_> = self
-            .weekly_users
-            .iter()
-            .map(|(week_start, pubkeys)| {
-                let mut counter = CounterTrusted::default();
+    async fn build_weekly_report(&self) -> Vec<WeeklyActiveUsers> {
+        let mut result = Vec::new();
 
-                for pubkey in pubkeys {
-                    let is_trusted = self.pre_cursor.is_trusted(pubkey);
-                    counter.incr(is_trusted, 1);
-                }
+        for (week_start, pubkeys) in &self.weekly_users {
+            let mut counter = CounterTrusted::default();
 
-                WeeklyActiveUsers {
-                    week_start: *week_start,
-                    users: counter,
-                }
-            })
-            .collect();
+            for pubkey in pubkeys {
+                let is_trusted = self.pre_cursor.is_trusted(pubkey).await;
+                counter.incr(is_trusted, 1);
+            }
+
+            result.push(WeeklyActiveUsers {
+                week_start: *week_start,
+                users: counter,
+            });
+        }
 
         result.sort_by_key(|w| w.week_start);
         result
@@ -98,7 +97,7 @@ impl StatObject for ActiveUsersReport {
         "active_users"
     }
 
-    fn incr(&mut self, ev: &NostrEvent) {
+    async fn incr(&mut self, ev: &NostrEventBorrowed<'_>) {
         const DAY: u64 = 60 * 60 * 24;
         const WEEK: u64 = DAY * 7;
 
@@ -107,31 +106,54 @@ impl StatObject for ActiveUsersReport {
         let week_start = ev.created_at - (ev.created_at % WEEK);
 
         // Track daily active users
-        self.daily_users
+        if self
+            .daily_users
             .entry(date)
-            .or_insert_with(HashSet::new)
-            .insert(ev.pubkey.clone());
+            .or_default()
+            .insert(ev.pubkey.to_string())
+        {
+            self.should_save = true;
+        }
 
         // Track weekly active users
-        self.weekly_users
+        if self
+            .weekly_users
             .entry(week_start)
-            .or_insert_with(HashSet::new)
-            .insert(ev.pubkey.clone());
+            .or_default()
+            .insert(ev.pubkey.to_string())
+        {
+            self.should_save = true;
+        }
     }
 
     async fn save(&mut self, base: &Path) -> anyhow::Result<()> {
+        if !self.should_save {
+            return Ok(());
+        }
+
+        let start = Instant::now();
+
         // Save daily active users
-        let daily_report = self.build_daily_report();
+        let daily_report = self.build_daily_report().await;
         let daily_path = base.join("daily_active_users.json");
         let daily_json = serde_json::to_string_pretty(&daily_report)?;
-        tokio::fs::write(daily_path, daily_json).await?;
+        tokio::fs::write(&daily_path, daily_json).await?;
 
         // Save weekly active users
-        let weekly_report = self.build_weekly_report();
+        let weekly_report = self.build_weekly_report().await;
         let weekly_path = base.join("weekly_active_users.json");
         let weekly_json = serde_json::to_string_pretty(&weekly_report)?;
-        tokio::fs::write(weekly_path, weekly_json).await?;
+        tokio::fs::write(&weekly_path, weekly_json).await?;
 
+        info!(
+            "Saved {} to {} and {} in {} ms",
+            self.name(),
+            daily_path.display(),
+            weekly_path.display(),
+            start.elapsed().as_millis()
+        );
+
+        self.should_save = false;
         Ok(())
     }
 
@@ -147,7 +169,9 @@ impl StatObject for ActiveUsersReport {
         // Reconstruct daily_users map (note: individual pubkeys are lost, only counts remain)
         self.daily_users.clear();
         for day in daily_report {
-            self.daily_users.entry(day.date).or_insert_with(HashSet::new);
+            self.daily_users
+                .entry(day.date)
+                .or_default();
         }
 
         // Load weekly active users
@@ -160,7 +184,9 @@ impl StatObject for ActiveUsersReport {
 
         self.weekly_users.clear();
         for week in weekly_report {
-            self.weekly_users.entry(week.week_start).or_insert_with(HashSet::new);
+            self.weekly_users
+                .entry(week.week_start)
+                .or_default();
         }
 
         Ok(())
